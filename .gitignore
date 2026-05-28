@@ -1,0 +1,14 @@
+# Lake build state — reproducible from the manifest, cache it instead.
+.lake/
+lake-packages/
+build/
+
+# OS / editor
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+
+# Claude
+.claude/

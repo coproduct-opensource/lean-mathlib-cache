@@ -1,0 +1,144 @@
+name: 'Lean / Mathlib Cache'
+description: >
+  Sets up elan + Lean for a Lake project, layers an opinionated three-key
+  cache (~/.elan + <project>/.lake + ~/.cache/mathlib), and optionally
+  fetches prebuilt Mathlib oleans via `lake exe cache get`. The cache key
+  hashes lean-toolchain, lakefile.{lean,toml}, and lake-manifest.json so
+  toolchain/dep bumps invalidate cleanly.
+
+  No more reinventing the 50-line elan + Lake + Mathlib boilerplate at the
+  top of every Lean workflow.
+
+author: 'coproduct-opensource'
+branding:
+  icon: 'package'
+  color: 'purple'
+
+inputs:
+  lean-project-dir:
+    description: >
+      Path to the Lake project (the directory containing `lean-toolchain`
+      and `lakefile.lean` or `lakefile.toml`). E.g. `lean/` or
+      `crates/portcullis-core/lean`.
+    required: true
+  build-target:
+    description: >
+      Optional Lake target to build after cache restore. If empty, the
+      action just sets up the environment and lets you `lake build`
+      yourself in a later step.
+    required: false
+    default: ''
+  fetch-mathlib-cache:
+    description: >
+      If "true" (default), run `lake exe cache get` to fetch prebuilt
+      Mathlib oleans from the official cache. Set "false" for projects
+      that don't depend on Mathlib (the executable won't exist and the
+      step would warn).
+    required: false
+    default: 'true'
+  cache-key-prefix:
+    description: >
+      Prefix for the Lake cache key. Useful when one repo has multiple
+      independent Lean projects you want cached separately (e.g.
+      "core-lean", "verifier-lean").
+    required: false
+    default: 'lean'
+  fail-on-mathlib-cache-miss:
+    description: >
+      If "true", the action fails when `lake exe cache get` doesn't
+      hydrate (i.e., the prebuilt oleans aren't published for the pinned
+      Mathlib revision). Default "false" — usually you want the cold
+      build to proceed.
+    required: false
+    default: 'false'
+
+outputs:
+  cache-hit:
+    description: >
+      "true" if the Lake/Mathlib cache key hit exactly (no Mathlib download
+      needed), "false" otherwise.
+    value: ${{ steps.lake-cache.outputs.cache-hit }}
+  lean-version:
+    description: >
+      Resolved Lean version (the first line of `lean --version`).
+    value: ${{ steps.lean-version.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install elan if missing
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ ! -x "$HOME/.elan/bin/elan" ]; then
+          echo "::group::Install elan"
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --no-modify-path
+          echo "::endgroup::"
+        else
+          echo "elan already installed — using cached copy"
+        fi
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+    - name: Cache Lake / Mathlib / elan
+      id: lake-cache
+      uses: actions/cache@v5
+      with:
+        path: |
+          ${{ inputs.lean-project-dir }}/.lake
+          ~/.elan
+          ~/.cache/mathlib
+        # Hash the four files that, when changed, should invalidate the
+        # cache: the toolchain (Lean version), both possible build
+        # description spellings, and the resolved dep manifest. hashFiles
+        # tolerates missing inputs, so this works for lakefile.lean and
+        # lakefile.toml projects alike.
+        key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ hashFiles(format('{0}/lean-toolchain', inputs.lean-project-dir), format('{0}/lakefile.lean', inputs.lean-project-dir), format('{0}/lakefile.toml', inputs.lean-project-dir), format('{0}/lake-manifest.json', inputs.lean-project-dir)) }}
+        restore-keys: |
+          ${{ inputs.cache-key-prefix }}-${{ runner.os }}-
+
+    - name: Verify Lean toolchain pinned
+      id: lean-version
+      shell: bash
+      working-directory: ${{ inputs.lean-project-dir }}
+      run: |
+        set -euo pipefail
+        # elan picks up the lean-toolchain file when invoked from inside
+        # the project; this both verifies the toolchain is downloadable
+        # and surfaces the resolved version for the action output.
+        VERSION=$(lean --version | head -1)
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        echo "Resolved: $VERSION"
+
+    - name: Fetch Mathlib cache (prebuilt oleans)
+      if: inputs.fetch-mathlib-cache == 'true'
+      shell: bash
+      working-directory: ${{ inputs.lean-project-dir }}
+      env:
+        FAIL_ON_MISS: ${{ inputs.fail-on-mathlib-cache-miss }}
+      run: |
+        set -euo pipefail
+        echo "::group::lake exe cache get"
+        if [ "$FAIL_ON_MISS" = "true" ]; then
+          lake exe cache get
+        else
+          # The `cache` executable only exists when Mathlib is a transitive
+          # dep. The `|| ...` covers (a) projects that accidentally set
+          # fetch-mathlib-cache: 'true' without a Mathlib dep, and (b) the
+          # case where prebuilt oleans haven't been published for this
+          # Mathlib rev yet.
+          lake exe cache get || echo "::warning::lake exe cache get failed — proceeding with cold mathlib build (set fetch-mathlib-cache: 'false' if this project has no Mathlib dep)"
+        fi
+        echo "::endgroup::"
+
+    - name: lake build target
+      if: inputs.build-target != ''
+      shell: bash
+      working-directory: ${{ inputs.lean-project-dir }}
+      env:
+        TARGET: ${{ inputs.build-target }}
+      run: |
+        set -euo pipefail
+        echo "::group::lake build $TARGET"
+        lake build "$TARGET"
+        echo "::endgroup::"
